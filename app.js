@@ -1,5 +1,5 @@
-// SignSpeak — minimal MVP using MediaPipe Hand Landmarker + TF.js KNN in the browser
-// No server; privacy-friendly. Collect your own samples and classify in real-time.
+// SignSpeak — MVP using MediaPipe Hand Landmarker + TF.js KNN
+// Debug-hardened: robust save/load, dataset checks, NaN guards, logs.
 
 import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3";
 
@@ -18,7 +18,6 @@ const modelFile = document.getElementById("modelFile");
 const predLabelEl = document.getElementById("predLabel");
 const predProbsEl = document.getElementById("predProbs");
 const smoothWindowEl = document.getElementById("smoothWindow");
-
 const appendModeBtn = document.getElementById("appendModeBtn");
 const wordModeBtn = document.getElementById("wordModeBtn");
 const stableMsEl = document.getElementById("stableMs");
@@ -29,20 +28,17 @@ const transcriptEl = document.getElementById("transcript");
 
 let handLandmarker;
 let classifier = knnClassifier.create();
-let lastPred = null;
-let predHistory = []; // for smoothing
-let running = true;
-// For translator
-let mode = "append"; // "append" letters vs "word"
+let predHistory = [];
+let mode = "append";
 let lastStable = { label: null, since: 0 };
 
-// --- MediaPipe init ---
+function log(...args) { console.log("[SignSpeak]", ...args); }
+
+// === MediaPipe init ===
 async function initLandmarker() {
   const filesetResolver = await FilesetResolver.forVisionTasks(
-    // Loads Wasm assets from CDN
     "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
   );
-
   handLandmarker = await HandLandmarker.createFromOptions(filesetResolver, {
     baseOptions: {
       modelAssetPath:
@@ -51,6 +47,7 @@ async function initLandmarker() {
     numHands: 2,
     runningMode: "VIDEO",
   });
+  log("HandLandmarker ready");
 }
 
 async function initWebcam() {
@@ -59,58 +56,49 @@ async function initWebcam() {
   await new Promise((res) => (video.onloadedmetadata = res));
   overlay.width = video.videoWidth;
   overlay.height = video.videoHeight;
+  log("Webcam ready", video.videoWidth, "x", video.videoHeight);
 }
 
-// --- Feature engineering ---
-// Turn landmarks into a rotation/scale-invariant embedding
+// === Embedding ===
+function ensureFinite(n) { return Number.isFinite(n) ? n : 0; }
+
 function embedLandmarks(landmarks) {
-  // landmarks: array of hands (each 21 points with x,y,z)
-  // Strategy: for each hand, translate so wrist (0) is origin; scale by palm size; then use a subset of pairwise distances
+  // 15 features per hand: 10 pairwise fingertip distances + 4 PIP angles + 1 orientation
+  // Two hands → 30-dim vector; pad with zeros if a hand is missing.
   const vec = [];
   for (const hand of landmarks) {
     if (!hand) continue;
     const base = hand[0]; // wrist
     const pts = hand.map(p => ({ x: p.x - base.x, y: p.y - base.y, z: (p.z || 0) - (base.z || 0) }));
-    // scale by distance wrist->index_mcp (5) as a proxy
     const scale = Math.hypot(pts[5].x, pts[5].y) || 1e-6;
     const s = 1.0 / scale;
-    // Normalize & push selective features (pairwise distances of fingertips + angles at PIP joints)
+
     const tipIdx = [4, 8, 12, 16, 20];
     for (let i = 0; i < tipIdx.length; i++) {
       for (let j = i + 1; j < tipIdx.length; j++) {
         const a = pts[tipIdx[i]], b = pts[tipIdx[j]];
-        vec.push(Math.hypot((a.x - b.x) * s, (a.y - b.y) * s));
+        vec.push(ensureFinite(Math.hypot((a.x - b.x) * s, (a.y - b.y) * s)));
       }
     }
-    const pipIdx = [6, 10, 14, 18]; // PIP joints for index..pinky
+    const pipIdx = [6, 10, 14, 18];
     for (const k of pipIdx) {
       const a = pts[k - 1], b = pts[k], c = pts[k + 1];
-      const ang = angle(a, b, c);
-      vec.push(ang / Math.PI); // normalize to [0,1]
+      const v1 = { x: a.x - b.x, y: a.y - b.y };
+      const v2 = { x: c.x - b.x, y: c.y - b.y };
+      const dot = v1.x * v2.x + v1.y * v2.y;
+      const m1 = Math.hypot(v1.x, v1.y), m2 = Math.hypot(v2.x, v2.y);
+      const ang = (m1 * m2 === 0) ? 0 : Math.acos(Math.min(1, Math.max(-1, dot / (m1 * m2))));
+      vec.push(ensureFinite(ang / Math.PI));
     }
-    // Handedness heuristic: sign of (index_mcp x pinky_mcp) z for rough orientation
+    const crossZ = (a, b) => a.x * b.y - a.y * b.x;
     const v1 = pts[5], v2 = pts[17];
-    vec.push(Math.sign(crossZ(v1, v2)));
+    vec.push(ensureFinite(Math.sign(crossZ(v1, v2))));
   }
-  // Pad to fixed length for 2 hands (if one hand missing)
-  const targetLen = 2 * ((5 * 4) / 2 + 4 + 1); // tips pairwise (10) + 4 angles + 1 orient = 15 per hand -> 30 for two hands
-  while (vec.length < targetLen) vec.push(0);
+  while (vec.length < 30) vec.push(0);
   return vec;
 }
 
-function angle(a, b, c) {
-  const v1 = { x: a.x - b.x, y: a.y - b.y };
-  const v2 = { x: c.x - b.x, y: c.y - b.y };
-  const dot = v1.x * v2.x + v1.y * v2.y;
-  const m1 = Math.hypot(v1.x, v1.y), m2 = Math.hypot(v2.x, v2.y);
-  if (m1 * m2 === 0) return 0;
-  let ang = Math.acos(Math.min(1, Math.max(-1, dot / (m1 * m2))));
-  return ang;
-}
-
-function crossZ(a, b) { return a.x * b.y - a.y * b.x; }
-
-// --- Drawing ---
+// === Drawing ===
 function drawLandmarks(landmarks) {
   ctx.clearRect(0, 0, overlay.width, overlay.height);
   ctx.lineWidth = 2;
@@ -126,14 +114,31 @@ function drawLandmarks(landmarks) {
   }
 }
 
-// --- Classification ---
+// === Helpers ===
+function datasetSize() {
+  const ds = classifier.getClassifierDataset();
+  return Object.keys(ds).length;
+}
+function classCounts() {
+  try { return classifier.getClassExampleCount(); }
+  catch {
+    const ds = classifier.getClassifierDataset();
+    const out = {};
+    for (const k of Object.keys(ds)) out[k] = ds[k].shape ? ds[k].shape[0] : 0;
+    return out;
+  }
+}
+
+// === Classification ===
 async function classify(vec) {
-  const numClasses = Object.keys(classifier.classDatasetMatrices).length;
-  if (numClasses === 0) return null;
-  const logits = tf.tensor(vec).reshape([1, vec.length]);
-  const res = await classifier.predictClass(logits, Math.min(5, numClasses));
-  logits.dispose();
-  return res; // {label, confidences: {label: prob}}
+  if (datasetSize() === 0) return null;
+  const input = tf.tensor(vec).reshape([1, vec.length]);
+  try {
+    const res = await classifier.predictClass(input, Math.min(5, datasetSize()));
+    return res; // {label, confidences}
+  } finally {
+    input.dispose();
+  }
 }
 
 function updateProbs(confidences) {
@@ -157,7 +162,6 @@ function smooth(label) {
   const N = Math.max(1, Math.min(60, parseInt(smoothWindowEl.value || "8", 10)));
   predHistory.push(label);
   if (predHistory.length > N) predHistory.shift();
-  // mode of last N
   const counts = {};
   for (const l of predHistory) counts[l] = (counts[l] || 0) + 1;
   let best = null, bestC = 0;
@@ -176,30 +180,31 @@ function updateTranslator(stableLabel, now) {
     if (mode === "append") {
       transcriptEl.value += stableLabel;
     } else {
-      // Emit whole token once
       transcriptEl.value += (transcriptEl.value.endsWith(" ") || transcriptEl.value.length === 0 ? "" : " ") + stableLabel + " ";
     }
-    // reset to avoid rapid repeats
     lastStable = { label: null, since: now };
   }
 }
 
-// --- UI handlers ---
+// === UI ===
 addSampleBtn.onclick = async () => {
   const lab = (labelInput.value || "").trim().toUpperCase();
   if (!lab) return alert("Enter a label (e.g., A, B, HELLO).");
   const lm = await getCurrentLandmarks();
   if (!lm) return alert("No hand detected.");
   const vec = embedLandmarks(lm);
-  classifier.addExample(tf.tensor(vec), lab);
+  const t = tf.tensor(vec).reshape([vec.length]);
+  classifier.addExample(t, lab);
+  t.dispose();
+  log("Added sample to", lab, "Counts:", classCounts());
 };
 
 clearLabelBtn.onclick = () => {
   const lab = (labelInput.value || "").trim().toUpperCase();
   if (!lab) return;
-  if (classifier.classDatasetMatrices[lab]) {
-    classifier.clearClass(lab);
-  }
+  if (datasetSize() === 0) return;
+  try { classifier.clearClass(lab); }
+  finally { log("Cleared label", lab, "Counts:", classCounts()); }
 };
 
 capture1.onclick = () => bulkCapture(1);
@@ -209,44 +214,64 @@ capture50.onclick = () => bulkCapture(50);
 async function bulkCapture(n) {
   const lab = (labelInput.value || "").trim().toUpperCase();
   if (!lab) return alert("Enter a label first.");
-  let captured = 0;
-  while (captured < n) {
+  let captured = 0, tries = 0;
+  while (captured < n && tries < n * 20) {
     const lm = await getCurrentLandmarks();
     if (lm) {
       const vec = embedLandmarks(lm);
-      classifier.addExample(tf.tensor(vec), lab);
+      const t = tf.tensor(vec).reshape([vec.length]);
+      classifier.addExample(t, lab);
+      t.dispose();
       captured++;
     }
+    tries++;
     await new Promise(r => setTimeout(r, 80));
   }
+  log(`Bulk captured ${captured}/${n} for ${lab}. Counts:`, classCounts());
 }
 
 saveModelBtn.onclick = async () => {
-  const dataset = await classifier.getClassifierDataset();
-  const obj = {};
-  Object.keys(dataset).forEach(k => {
-    obj[k] = Array.from(dataset[k].dataSync());
-  });
-  const shapes = {};
-  Object.keys(dataset).forEach(k => shapes[k] = dataset[k].shape);
-  const payload = { data: obj, shapes };
+  const ds = classifier.getClassifierDataset();
+  const labels = Object.keys(ds);
+  if (labels.length === 0) {
+    alert("No samples to save yet.");
+    log("Save aborted: empty dataset");
+    return;
+  }
+  const payload = {};
+  for (const lab of labels) {
+    const t = ds[lab];
+    payload[lab] = { shape: t.shape, data: Array.from(t.dataSync()) };
+  }
   const blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "signspeak_knn.json";
   a.click();
+  log("Saved dataset with labels:", labels);
 };
 
 loadModelBtn.onclick = async () => {
   const file = modelFile.files[0];
   if (!file) return alert("Choose a JSON file first.");
   const text = await file.text();
-  const payload = JSON.parse(text);
-  const tensors = {};
-  Object.keys(payload.data).forEach(k => {
-    tensors[k] = tf.tensor(payload.data[k], payload.shapes[k]);
-  });
+  const json = JSON.parse(text);
+
+  // Accept both old and new schemas
+  let tensors = {};
+  if (json.data && json.shapes) {
+    // Old schema
+    for (const k of Object.keys(json.data)) {
+      tensors[k] = tf.tensor(json.data[k], json.shapes[k]);
+    }
+  } else {
+    // New per-label {shape,data}
+    for (const [lab, obj] of Object.entries(json)) {
+      tensors[lab] = tf.tensor(obj.data, obj.shape);
+    }
+  }
   classifier.setClassifierDataset(tensors);
+  log("Loaded dataset. Counts:", classCounts());
 };
 
 appendModeBtn.onclick = () => { mode = "append"; appendModeBtn.classList.add("active"); wordModeBtn.classList.remove("active"); };
@@ -263,17 +288,16 @@ async function getCurrentLandmarks() {
   return res.landmarks;
 }
 
-// --- Main loop ---
+// === Main loop ===
 async function loop() {
-  if (!running) return;
   const lm = await getCurrentLandmarks();
   if (lm) {
     const vec = embedLandmarks(lm);
-    const res = await classify(vec);
-    if (res) {
-      const label = smooth(res.label || "—");
+    const pred = await classify(vec);
+    if (pred && pred.label != null) {
+      const label = smooth(pred.label || "—");
       predLabelEl.textContent = label || "—";
-      updateProbs(res.confidences);
+      updateProbs(pred.confidences);
       updateTranslator(label, performance.now());
     } else {
       predLabelEl.textContent = "—";
@@ -289,5 +313,6 @@ async function loop() {
 (async function main() {
   await initWebcam();
   await initLandmarker();
+  log("Ready. Tip: open DevTools → Console to see training counts and debug logs.");
   loop();
 })();
