@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SignSpeak — Live Sign → Text</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <!-- TensorFlow.js + KNN Classifier -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/knn-classifier@1.2.2/dist/knn-classifier.min.js"></script>
+</head>
+<body>
+  <header>
+    <h1>SignSpeak</h1>
+    <p>Live Sign Language → Text (on-device)</p>
+  </header>
+
+  <main>
+    <section class="left">
+      <div class="video-wrap">
+        <video id="webcam" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+      </div>
+
+      <div class="controls">
+        <div class="row">
+          <label>Current Label</label>
+          <input id="labelInput" placeholder="e.g., A, B, HELLO, THANKS" />
+          <button id="addSampleBtn">Add Sample</button>
+          <button id="clearLabelBtn">Clear Label</button>
+        </div>
+        <div class="row">
+          <label>Capture</label>
+          <button id="capture1">x1</button>
+          <button id="capture10">x10</button>
+          <button id="capture50">x50</button>
+        </div>
+        <div class="row">
+          <label>Model</label>
+          <button id="saveModelBtn">Save</button>
+          <button id="loadModelBtn">Load</button>
+          <input id="modelFile" type="file" accept=".json" />
+        </div>
+        <div class="row">
+          <label>Smoothing (frames)</label>
+          <input id="smoothWindow" type="number" min="1" max="60" step="1" value="8" />
+        </div>
+      </div>
+    </section>
+
+    <section class="right">
+      <div class="output">
+        <h3>Live Prediction</h3>
+        <div id="predLabel">—</div>
+        <div class="probs" id="predProbs"></div>
+      </div>
+
+      <div class="translator">
+        <h3>Translator</h3>
+        <div class="row">
+          <button id="appendModeBtn" class="active">Letter mode (append when stable)</button>
+          <button id="wordModeBtn">Word mode (emit whole tokens)</button>
+        </div>
+        <div class="row">
+          <label>Stable ms</label>
+          <input id="stableMs" type="number" min="100" step="50" value="600" />
+          <button id="backspaceBtn">⌫</button>
+          <button id="spaceBtn">Space</button>
+          <button id="clearTextBtn">Clear</button>
+        </div>
+        <textarea id="transcript" placeholder="Your translated text will appear here..."></textarea>
+      </div>
+
+      <details>
+        <summary>Quick tips</summary>
+        <ul>
+          <li>Good lighting, one-color background helps.</li>
+          <li>Record 30–100 samples per label with different orientations.</li>
+          <li>Use letter mode for finger-spelling; press Space between words.</li>
+          <li>Everything runs locally in your browser (no video upload).</li>
+        </ul>
+      </details>
+    </section>
+  </main>
+
+  <footer>
+    <small>Built with MediaPipe Hand Landmarker + TensorFlow.js KNN. Privacy-friendly, on-device.</small>
+  </footer>
+
+  <!-- MediaPipe Tasks Vision (ESM import used inside app.js) -->
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
